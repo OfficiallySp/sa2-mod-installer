@@ -23,6 +23,11 @@
     "electron-store": "^8.1.0",
     "node-stream-zip": "^1.15.0"
   },
+  "overrides": {
+    "tar": "^8.0.2",
+    "node-gyp": "^13.2.0",
+    "minimatch@>=7.4.0 <11.0.8": "^11.0.8"
+  },
   "build": {
     "appId": "com.sa2.modinstaller",
     "productName": "SA2 Mod Installer",
