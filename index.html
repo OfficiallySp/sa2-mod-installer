@@ -3,6 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'">
     <title>SA2 Mod Installer</title>
     <link rel="stylesheet" href="styles.css">
 </head>
@@ -36,6 +37,7 @@
                         <li>Set up everything for the optimal SA2 experience</li>
                     </ul>
                     <p><strong>Note:</strong> Make sure you have Sonic Adventure 2 installed on your PC before proceeding.</p>
+                    <p class="linux-only"><strong>Linux / Steam Deck:</strong> launch Sonic Adventure 2 once from Steam before you start (this creates its Proton prefix), and install <strong>Protontricks</strong> (Discover store on Steam Deck). Run this installer in Desktop Mode.</p>
                 </div>
                 <div class="warning-box">
                     <p>⚠️ This installer requires an active internet connection to download mods from GameBanana.</p>
@@ -46,7 +48,6 @@
             <div id="step-detect" class="step">
                 <h2>Game Detection</h2>
                 <div class="description">
-                    <p>Searching for Sonic Adventure 2 installation...</p>
                     <div class="detection-status">
                         <div class="spinner" id="detection-spinner"></div>
                         <p id="detection-message">Scanning system...</p>
@@ -61,10 +62,13 @@
                         <div class="error-box">
                             <p>❌ Could not automatically detect Sonic Adventure 2.</p>
                             <p>Please browse to your game installation folder.</p>
-                            <p>For Example "C:\Program Files\Steam\steamapps\common\Sonic Adventure 2".</p>
+                            <p class="windows-only">For Example "C:\Program Files\Steam\steamapps\common\Sonic Adventure 2".</p>
+                            <p class="linux-only">For example "~/.local/share/Steam/steamapps/common/Sonic Adventure 2", or on a Steam Deck SD card "/run/media/mmcblk0p1/steamapps/common/Sonic Adventure 2". Selecting the Steam library folder also works.</p>
                         </div>
-                        <button class="browse-btn" id="browse-btn">Browse...</button>
                     </div>
+                    <div id="linux-detect-info" class="linux-only info-box linux-detect-info hidden"></div>
+                    <button class="browse-btn hidden" id="browse-btn">Browse...</button>
+                    <button class="link-btn linux-only hidden" id="existing-setup-btn">Manage existing installation</button>
                 </div>
             </div>
 
@@ -99,11 +103,12 @@
                         <div class="success-box">
                             <p>✅ Installation Complete!</p>
                             <p>All selected mods have been installed successfully.</p>
-                            <p>You can now launch Sonic Adventure 2 with the SA2 Mod Manager.</p>
+                            <p>Click Next to finish setting up SA Mod Manager.</p>
                         </div>
                         <div class="install-checkbox" style="margin-bottom: 15px;">
                             <input type="checkbox" id="open-modloader-checkbox" checked>
-                            <label for="open-modloader-checkbox">Open SA2 Mod Manager after installation</label>
+                            <label for="open-modloader-checkbox">Open SA Mod Manager when I click Next</label>
+                            <span class="linux-only linux-inline-hint">(if Proton and .NET are ready)</span>
                         </div>
                     </div>
                     <div id="install-error" class="hidden">
@@ -117,13 +122,13 @@
 
             <!-- Step 5: Complete -->
             <div id="step-complete" class="step">
-                <h2>Installation Complete!</h2>
+                <h2 id="completion-title">Installation Complete!</h2>
                 <div class="description">
-                    <div class="success-box large">
+                    <div id="completion-success" class="success-box large">
                         <h3>🎉 Success!</h3>
                         <p>Sonic Adventure 2 mods have been installed successfully.</p>
                     </div>
-                    <div class="next-steps">
+                    <div class="next-steps windows-only">
                         <h3>Next Steps:</h3>
                         <ol>
                             <li>Launch SA2 Mod Manager from your game folder</li>
@@ -132,9 +137,33 @@
                             <li>Click "Save & Play" in the Mod Manager to start the game</li>
                         </ol>
                     </div>
+                    <div id="linux-setup" class="linux-only linux-setup">
+                        <h3>Linux / Steam Deck: set up SA Mod Manager</h3>
+                        <p class="linux-hint">SA Mod Manager is a Windows program. It runs inside Sonic Adventure 2's own Proton prefix (Steam app 213610) through Protontricks.</p>
+                        <ul class="linux-checklist" id="linux-checklist"></ul>
+                        <div id="linux-issues" class="warning-box hidden"></div>
+                        <div class="linux-actions">
+                            <button id="linux-grant-btn" class="link-btn hidden">Allow access</button>
+                            <button id="linux-prereq-btn" class="link-btn">1. Install .NET + VC++ into SA2 prefix</button>
+                            <button id="linux-launch-btn" class="link-btn">2. Open SA Mod Manager</button>
+                            <button id="linux-refresh-btn" class="link-btn link-btn-secondary">Refresh</button>
+                        </div>
+                        <p id="linux-busy" class="linux-busy hidden"></p>
+                        <div id="linux-result" class="hidden"></div>
+                        <pre id="linux-log" class="linux-log hidden"></pre>
+                        <ol class="linux-next">
+                            <li>In SA Mod Manager, select Sonic Adventure 2. Add your game folder if needed and install the loader if prompted. Enable your mods and click <strong>Save</strong>.</li>
+                            <li>Close the Manager and start Sonic Adventure 2 from Steam as usual (Desktop or Game Mode). Check that your selected mods are active.</li>
+                            <li>To change mods later, return to Game Detection and choose <strong>Manage existing installation</strong>.</li>
+                        </ol>
+                        <details class="linux-commands-box">
+                            <summary>Prefer the terminal? Show the commands</summary>
+                            <pre id="linux-commands" class="linux-commands"></pre>
+                        </details>
+                    </div>
                     <div class="info-box">
                         <p>For more mods and updates, visit:</p>
-                        <button class="link-btn" onclick="window.api.openExternal('https://gamebanana.com/mods/games/5855')">
+                        <button class="link-btn" id="gamebanana-btn">
                             More SA2 Mods
                         </button>
                     </div>
@@ -150,6 +179,7 @@
         </div>
     </div>
 
+    <script src="linux-ui.js"></script>
     <script src="renderer.js"></script>
 </body>
 </html>

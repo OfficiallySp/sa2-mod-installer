@@ -5,23 +5,22 @@
   "main": "main.js",
   "scripts": {
     "start": "electron .",
+    "test": "node --test test/*.test.js",
     "build-win": "electron-builder --win",
+    "build-linux": "electron-builder --linux --x64",
     "build": "electron-builder",
     "dist": "electron-builder"
   },
   "author": "SA2 Mod Installer Team",
   "license": "MIT",
   "devDependencies": {
+    "@electron/asar": "^3.4.1",
     "@electron/rebuild": "^4.2.1",
     "electron": "^43.9.2",
     "electron-builder": "^26.18.0"
   },
   "dependencies": {
-    "7zip-bin": "^5.2.0",
-    "adm-zip": "^0.6.1",
-    "axios": "^1.20.0",
-    "electron-store": "^8.1.0",
-    "node-stream-zip": "^1.15.0"
+    "7zip-bin": "^5.2.0"
   },
   "overrides": {
     "tar": "^8.0.2",
@@ -34,6 +33,21 @@
     "directories": {
       "output": "dist"
     },
+    "files": [
+      "main.js",
+      "preload.js",
+      "index.html",
+      "renderer.js",
+      "linux-ui.js",
+      "styles.css",
+      "linux/**/*.js",
+      "lib/**/*.js",
+      "LICENSE",
+      "assets/*.png",
+      "assets/icon.ico",
+      "assets/previews/*",
+      "assets/cutsceneicat/index.html"
+    ],
     "asarUnpack": [
       "**/node_modules/7zip-bin/**/*"
     ],
@@ -44,6 +58,29 @@
     "nsis": {
       "oneClick": false,
       "allowToChangeInstallationDirectory": true
-    }
+    },
+    "linux": {
+      "target": [
+        {
+          "target": "AppImage",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "tar.gz",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "assets/icon.png",
+      "category": "Game",
+      "executableName": "sa2-mod-installer",
+      "artifactName": "SA2-Mod-Installer-${version}-linux-${arch}.${ext}",
+      "synopsis": "Sonic Adventure 2 mod installer for Linux and Steam Deck",
+      "description": "Installs SA Mod Manager and recommended Sonic Adventure 2 mods into the Steam (Proton) version of the game, and sets up SA Mod Manager in the game's Proton prefix with Protontricks."
+    },
+    "afterPack": "./scripts/verify-package.cjs"
   }
 }

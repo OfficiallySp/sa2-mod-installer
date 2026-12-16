@@ -2,17 +2,35 @@ const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
 const path = require('path');
 const fs = require('fs').promises;
 const fsSync = require('fs');
-const axios = require('axios');
-const AdmZip = require('adm-zip');
-const StreamZip = require('node-stream-zip');
 const sevenBin = require('7zip-bin');
 const { exec } = require('child_process');
 const { promisify } = require('util');
 const execAsync = promisify(exec);
+const installer = require('./lib/installer');
+const { fetchJson } = require('./lib/network');
+const installCoordinator = installer.createInstallCoordinator();
+let activeInstall = null;
+
+// Linux / Steam Deck support (Steam library detection, Proton prefix and
+// Protontricks integration) lives in ./linux. It is not loaded on Windows.
+const isLinux = process.platform === 'linux';
+const linuxSupport = isLinux ? require('./linux') : null;
 
 // Helper function to get the correct path to 7za executable
 // Handles both development and packaged builds (with asar unpacking)
 function get7zaPath() {
+  const sevenZipPath = resolve7zaPath();
+  if (isLinux) {
+    // The packaged binary may have lost its executable bit and an AppImage is
+    // mounted read-only, so fall back to an executable copy in userData.
+    return linuxSupport.ensureExecutable(sevenZipPath, {
+      fallbackDir: path.join(app.getPath('userData'), 'bin')
+    });
+  }
+  return sevenZipPath;
+}
+
+function resolve7zaPath() {
   let sevenZipPath = sevenBin.path7za;
   
   // Check if we're running from a packaged app
@@ -66,9 +84,7 @@ const logger = {
 // Configuration
 const CONFIG = {
   gameExecutables: ['sonic2app.exe', 'Sonic Adventure 2.exe'],
-  modManagerUrl: 'https://github.com/X-Hax/SA-Mod-Manager/releases/latest',
   defaultModsPath: 'mods',
-  steamAppId: 213610,
   registryPaths: [
     'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall',
     'HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall'
@@ -171,19 +187,44 @@ const MODS_LIST = [
 ];
 
 function createWindow() {
+  // Linux / Steam Deck: fit small or scaled screens (Deck: 1280x800, often
+  // with display scaling) and allow resizing; the content area scrolls.
+  let linuxSizing = {};
+  if (isLinux) {
+    const { width: areaW, height: areaH } = require('electron').screen.getPrimaryDisplay().workAreaSize;
+    linuxSizing = {
+      width: Math.min(760, areaW),
+      height: Math.min(720, areaH),
+      minWidth: Math.min(560, areaW),
+      minHeight: Math.min(480, areaH),
+      resizable: true
+    };
+  }
   mainWindow = new BrowserWindow({
     width: 680,
     height: 680,
     resizable: false,
+    ...linuxSizing,
     webPreferences: {
       nodeIntegration: false,
       contextIsolation: true,
       preload: path.join(__dirname, 'preload.js')
     },
-    icon: path.join(__dirname, 'assets', 'icon.ico'),
+    // .ico window icons are Windows-only; Linux needs a PNG.
+    icon: path.join(__dirname, 'assets', isLinux ? 'icon.png' : 'icon.ico'),
     autoHideMenuBar: true
   });
 
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (url === require('node:url').pathToFileURL(path.join(__dirname, 'assets/cutsceneicat/index.html')).href) {
+      return { action: 'allow', overrideBrowserWindowOptions: {
+        webPreferences: { sandbox: true, nodeIntegration: false, contextIsolation: true }
+      } };
+    }
+    if (url === 'https://youtu.be/4hvMyxoLN2s') shell.openExternal(url).catch(logger.error);
+    return { action: 'deny' };
+  });
+  mainWindow.webContents.on('will-navigate', (event) => event.preventDefault());
   mainWindow.loadFile('index.html');
   
   if (process.env.NODE_ENV === 'development') {
@@ -191,9 +232,21 @@ function createWindow() {
   }
 
   mainWindow.on('closed', () => {
+    installCoordinator.cancel('Installer window closed');
     mainWindow = null;
   });
 }
+
+let quitPending = false;
+app.on('before-quit', (event) => {
+  if (!activeInstall) return;
+  event.preventDefault();
+  if (quitPending) return;
+  quitPending = true;
+  installCoordinator.cancel('Application quitting');
+  // Give the installer time to restore staged files and close streams.
+  activeInstall.finally(() => app.quit());
+});
 
 app.whenReady().then(() => {
   createWindow();
@@ -216,6 +269,14 @@ app.on('window-all-closed', () => {
 // Detect SA2 installation
 ipcMain.handle('detect-game', async () => {
   try {
+    if (isLinux) {
+      // Native, Flatpak and Snap Steam, all libraries in libraryfolders.vdf
+      // (secondary drives, SD cards) plus SA2's Proton prefix.
+      const result = await linuxSupport.detectGame({ gameExecutables: CONFIG.gameExecutables });
+      if (result.found) result.hasManager = Boolean(await linuxSupport.findManagerExe(result.path));
+      return result;
+    }
+
     // Check Steam installation
     const steamPath = await findSteamGame();
     if (steamPath) {
@@ -238,16 +299,25 @@ ipcMain.handle('detect-game', async () => {
 
 // Browse for game folder
 ipcMain.handle('browse-game-folder', async () => {
-  const result = await dialog.showOpenDialog(mainWindow, {
+  const dialogOptions = {
     properties: ['openDirectory'],
     title: 'Select Sonic Adventure 2 Installation Folder'
-  });
+  };
+  if (isLinux) {
+    dialogOptions.properties.push('showHiddenFiles'); // ~/.local/share/Steam is hidden
+    dialogOptions.defaultPath = app.getPath('home');
+  }
+  const result = await dialog.showOpenDialog(mainWindow, dialogOptions);
 
   if (!result.canceled && result.filePaths.length > 0) {
-    const gamePath = result.filePaths[0];
+    let gamePath = result.filePaths[0];
+    if (isLinux) {
+      // Accept a Steam library / steamapps / common folder and find SA2 inside it.
+      gamePath = (await linuxSupport.resolveGameDirFromSelection(gamePath, { gameExecutables: CONFIG.gameExecutables })) || gamePath;
+    }
     const isValid = await validateGamePath(gamePath);
     if (isValid) {
-      return { found: true, path: gamePath };
+      return { found: true, path: gamePath, hasManager: isLinux && Boolean(await linuxSupport.findManagerExe(gamePath)) };
     } else {
       return { found: false, error: 'Invalid game folder. Could not find game executable.' };
     }
@@ -269,7 +339,7 @@ ipcMain.handle('get-mods-list', async () => {
 });
 
 // Download and install mods
-ipcMain.handle('install-mods', async (event, { gamePath, selectedMods, openModloader }) => {
+ipcMain.handle('install-mods', async (event, { gamePath, selectedMods } = {}) => {
   try {
     // Input validation
     if (!gamePath || typeof gamePath !== 'string') {
@@ -281,77 +351,32 @@ ipcMain.handle('install-mods', async (event, { gamePath, selectedMods, openModlo
     if (!await validateGamePath(gamePath)) {
       throw new Error('Invalid game installation path');
     }
-    
-    const modsPath = path.join(gamePath, CONFIG.defaultModsPath);
-    
-    // Create mods directory if it doesn't exist
-    await fs.mkdir(modsPath, { recursive: true });
 
-    // Download and install mod manager first
-    event.sender.send('install-progress', { 
-      status: 'downloading', 
-      message: 'Downloading SA2 Mod Manager...', 
-      progress: 0 
-    });
-    
-    await downloadModManager(gamePath);
-
-    // Download and install selected mods
-    let completed = 0;
-    const total = selectedMods.length;
-
-    for (const modId of selectedMods) {
-      const mod = MODS_LIST.find(m => m.id === modId);
-      if (!mod) continue;
-
-      event.sender.send('install-progress', { 
-        status: 'downloading', 
-        message: `Downloading ${mod.name}...`, 
-        progress: Math.round((completed / total) * 100) 
-      });
-
-      if (mod.id === 'sa2_mod_loader') {
-        // Mod loader is installed with the mod manager, skip separate download
-        console.log(`Skipping separate download for ${mod.name} - included with mod manager`);
-      } else if (mod.gameBananaId) {
-        await downloadModFromGameBanana(mod, modsPath);
-      } else {
-        console.log(`No download method configured for ${mod.name}, skipping`);
-      }
-
-      completed++;
-      event.sender.send('install-progress', { 
-        status: 'installing', 
-        message: `Installed ${mod.name}`, 
-        progress: Math.round((completed / total) * 100) 
-      });
+    if (isLinux && await linuxSupport.steam.isProcessRunning(CONFIG.gameExecutables)) {
+      throw new Error('Close Sonic Adventure 2 before installing mods.');
     }
-
-    // Configure mods
-    event.sender.send('install-progress', { 
-      status: 'configuring', 
-      message: 'Configuring mods...', 
-      progress: 100 
+    const sender = event.sender;
+    if (sender.isDestroyed()) return { success: false, cancelled: true };
+    if (activeInstall) throw new Error('An installation is already in progress.');
+    activeInstall = installCoordinator.start({
+      gamePath,
+      selectedMods,
+      modsList: MODS_LIST,
+      defaultModsPath: CONFIG.defaultModsPath,
+      get7zaPath,
+      logger,
+      onProgress: (payload) => {
+        if (!sender.isDestroyed()) {
+          sender.send('install-progress', payload);
+        }
+      }
     });
 
-    await configureModsIni(gamePath, selectedMods);
-
-    // Open mod manager if requested
-    if (openModloader) {
-      const modManagerPath = path.join(gamePath, 'SA2ModManager.exe');
-      try {
-        // Check if the file exists
-        await fs.access(modManagerPath);
-        // Open the mod manager
-        shell.openPath(modManagerPath);
-        console.log('Opened SA2 Mod Manager');
-      } catch (error) {
-        console.error('Failed to open mod manager:', error);
-        // Don't fail the installation if we can't open the mod manager
-      }
+    try {
+      return await activeInstall;
+    } finally {
+      activeInstall = null;
     }
-
-    return { success: true };
   } catch (error) {
     console.error('Installation error:', error);
     return { success: false, error: error.message };
@@ -361,6 +386,10 @@ ipcMain.handle('install-mods', async (event, { gamePath, selectedMods, openModlo
 // Helper Functions
 
 async function findSteamGame() {
+  if (isLinux) {
+    const result = await linuxSupport.detectGame({ gameExecutables: CONFIG.gameExecutables });
+    return result.found ? result.path : null;
+  }
   try {
     // Common Steam installation paths
     const steamPaths = [
@@ -397,6 +426,8 @@ async function findSteamGame() {
 }
 
 async function findGameInRegistry() {
+  // The Windows registry only exists on Windows.
+  if (process.platform !== 'win32') return null;
   // Search Windows registry for SA2 installation using Windows commands
   try {
     const registryPaths = [
@@ -439,6 +470,11 @@ async function findGameInRegistry() {
 
 async function validateGamePath(gamePath) {
   if (!gamePath) return false;
+
+  if (isLinux) {
+    // Linux filesystems are case-sensitive; match the executable name loosely.
+    return linuxSupport.isValidGameDir(gamePath, CONFIG.gameExecutables);
+  }
   
   try {
     const files = await fs.readdir(gamePath);
@@ -448,414 +484,34 @@ async function validateGamePath(gamePath) {
   }
 }
 
-async function downloadModManager(gamePath) {
-  console.log('Downloading SA2 Mod Manager from GitHub...');
-  
-  try {
-    // Get latest release from GitHub API
-    const repoUrl = 'https://api.github.com/repos/X-Hax/SA-Mod-Manager/releases/latest';
-    const releaseResponse = await axios.get(repoUrl, {
-      headers: {
-        'User-Agent': 'SA2ModInstaller/1.0',
-        'Accept': 'application/vnd.github.v3+json'
-      },
-      timeout: 30000
-    });
-
-    const release = releaseResponse.data;
-    console.log(`Found SA Mod Manager ${release.tag_name}`);
-    
-    // Find the Windows executable in assets
-    const windowsAsset = release.assets.find(asset => 
-      asset.name.toLowerCase().includes('windows') || 
-      asset.name.toLowerCase().endsWith('.exe') ||
-      asset.name.toLowerCase().endsWith('.zip')
-    );
-
-    if (!windowsAsset) {
-      throw new Error('Could not find Windows executable in GitHub releases');
-    }
-
-    console.log(`Downloading ${windowsAsset.name} (${Math.round(windowsAsset.size / 1024 / 1024)} MB)`);
-    
-    // Download the mod manager
-    const downloadResponse = await axios.get(windowsAsset.browser_download_url, {
-      responseType: 'arraybuffer',
-      headers: {
-        'User-Agent': 'SA2ModInstaller/1.0'
-      },
-      timeout: 300000, // 5 minutes for large download
-      onDownloadProgress: (progressEvent) => {
-        if (progressEvent.total) {
-          const percentCompleted = Math.round((progressEvent.loaded * 100) / progressEvent.total);
-          console.log(`Mod Manager download progress: ${percentCompleted}%`);
-        }
-      }
-    });
-
-    // Handle different file types
-    const fileName = windowsAsset.name.toLowerCase();
-    
-    if (fileName.endsWith('.exe')) {
-      // Direct executable
-      const modManagerPath = path.join(gamePath, 'SA2ModManager.exe');
-      await fs.writeFile(modManagerPath, downloadResponse.data);
-      console.log('SA2 Mod Manager executable installed');
-      
-    } else if (fileName.endsWith('.zip')) {
-      // ZIP archive - extract it
-      console.log('Extracting SA2 Mod Manager from ZIP...');
-      
-      const tempZipPath = path.join(gamePath, 'temp_modmanager.zip');
-      await fs.writeFile(tempZipPath, downloadResponse.data);
-      
-      const zip = new AdmZip(tempZipPath);
-      const entries = zip.getEntries();
-      
-      // Find the main executable
-      const exeEntry = entries.find(entry => entry.entryName.toLowerCase().endsWith('.exe'));
-      if (exeEntry) {
-        const modManagerPath = path.join(gamePath, 'SA2ModManager.exe');
-        await fs.writeFile(modManagerPath, exeEntry.getData());
-        console.log(`Extracted ${exeEntry.entryName} as SA2ModManager.exe`);
-      }
-      
-      // Extract other important files (DLLs, etc.)
-      for (const entry of entries) {
-        if (!entry.isDirectory) {
-          const entryPath = path.join(gamePath, path.basename(entry.entryName));
-          // Don't overwrite the main executable we already renamed
-          if (!entry.entryName.toLowerCase().endsWith('.exe') || !exeEntry) {
-            await fs.writeFile(entryPath, entry.getData());
-            console.log(`Extracted ${entry.entryName}`);
-          }
-        }
-      }
-      
-      // Clean up temp file
-      await fs.unlink(tempZipPath);
-      
-    } else {
-      throw new Error(`Unsupported mod manager file format: ${fileName}`);
-    }
-
-    // Create basic mods.ini if it doesn't exist
-    const modsIni = path.join(gamePath, 'mods.ini');
-    try {
-      await fs.access(modsIni);
-    } catch {
-      await fs.writeFile(modsIni, `; SA2 Mods Configuration
-[Main]
-EnabledMods=
-UpdateCheck=1
-
-[ModManager]
-Theme=Dark
-`);
-      console.log('Created mods.ini configuration file');
-    }
-    
-    console.log('SA2 Mod Manager installation completed successfully');
-    
-  } catch (error) {
-    console.error('Error downloading SA2 Mod Manager:', error);
-    
-    if (error.response) {
-      console.error(`GitHub API Status: ${error.response.status}`);
-      if (error.response.status === 403) {
-        throw new Error('GitHub API rate limit exceeded. Please try again later.');
-      } else if (error.response.status === 404) {
-        throw new Error('SA Mod Manager repository not found. Please check the repository URL.');
-      }
-    }
-    
-    throw new Error(`Failed to download SA2 Mod Manager: ${error.message}`);
-  }
-}
-
-async function downloadModFromGameBanana(mod, modsPath) {
-  if (!mod.gameBananaId) {
-    console.log(`No GameBanana ID for ${mod.name}, skipping download`);
-    return;
-  }
-
-  try {
-    // GameBanana API endpoint with required properties parameter
-    const apiUrl = `https://gamebanana.com/apiv8/Mod/${mod.gameBananaId}?_csvProperties=_aFiles,_sName,_idRow`;
-    
-    console.log(`Attempting to download ${mod.name} from: ${apiUrl}`);
-    
-    // Get mod info with proper headers
-    const modInfo = await axios.get(apiUrl, {
-      headers: {
-        'User-Agent': 'SA2ModInstaller/1.0',
-        'Accept': 'application/json',
-      },
-      timeout: 30000
-    });
-    
-    console.log(`Mod info retrieved for ${mod.name}`);
-    
-    // Find download URL (check for _aFiles array)
-    if (modInfo.data && modInfo.data._aFiles && modInfo.data._aFiles.length > 0) {
-      const fileInfo = modInfo.data._aFiles[0];
-      const downloadUrl = fileInfo._sDownloadUrl;
-      
-      console.log(`Download URL found: ${downloadUrl}`);
-      
-      // Download the mod with better handling
-      const response = await axios.get(downloadUrl, { 
-        responseType: 'arraybuffer',
-        headers: {
-          'User-Agent': 'SA2ModInstaller/1.0',
-          'Accept': 'application/octet-stream, application/zip, */*',
-        },
-        maxRedirects: 5,
-        timeout: 120000, // 2 minutes for download
-        onDownloadProgress: (progressEvent) => {
-          if (progressEvent.total) {
-            const percentCompleted = Math.round((progressEvent.loaded * 100) / progressEvent.total);
-            console.log(`Download progress for ${mod.name}: ${percentCompleted}%`);
-          }
-        }
-      });
-
-      console.log(`Downloaded ${response.data.byteLength} bytes for ${mod.name}`);
-      console.log(`Content-Type: ${response.headers['content-type']}`);
-      
-      // Check file type by magic bytes
-      const buffer = Buffer.from(response.data);
-      const magicBytes = buffer.slice(0, 6);
-      
-      const zipMagic = Buffer.from([0x50, 0x4b]); // PK (ZIP signature)
-      const sevenZMagic = Buffer.from([0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c]); // 7z signature
-      
-      const isZipFile = buffer.slice(0, 2).equals(zipMagic);
-      const is7zFile = magicBytes.equals(sevenZMagic);
-      
-      console.log(`File type - ZIP: ${isZipFile}, 7z: ${is7zFile}, Magic bytes: ${magicBytes.toString('hex')}`);
-      
-      if (!isZipFile && !is7zFile) {
-        // Check if it's an HTML redirect page
-        const contentStr = buffer.toString('utf8', 0, Math.min(500, buffer.length));
-        
-        if (contentStr.includes('<html') || contentStr.includes('<!DOCTYPE')) {
-          throw new Error(`Download appears to be HTML page instead of archive file. The mod may require manual download.`);
-        }
-        
-        console.log('File content start:', contentStr.substring(0, 200));
-        throw new Error(`Downloaded file is not a supported archive format (ZIP/7z). Content-Type: ${response.headers['content-type']}`);
-      }
-
-      // Save and extract based on file type
-      const modFolder = path.join(modsPath, mod.id);
-      await fs.mkdir(modFolder, { recursive: true });
-      
-      console.log(`Extracting ${mod.name}...`);
-      
-      if (isZipFile) {
-        // Handle ZIP files
-        const zipPath = path.join(modsPath, `${mod.id}.zip`);
-        await fs.writeFile(zipPath, response.data);
-        
-        const zip = new AdmZip(zipPath);
-        zip.extractAllTo(modFolder, true);
-        
-        // Clean up zip file
-        await fs.unlink(zipPath);
-        
-      } else if (is7zFile) {
-        // Handle 7z files using 7zip-bin
-        const archivePath = path.join(modsPath, `${mod.id}.7z`);
-        await fs.writeFile(archivePath, response.data);
-        
-        try {
-          // Get the correct path to 7za executable (handles asar unpacking)
-          const sevenZipPath = get7zaPath();
-          
-          // Verify the executable exists
-          try {
-            await fs.access(sevenZipPath);
-          } catch (accessError) {
-            throw new Error(`7za executable not found at: ${sevenZipPath}. Please ensure the app is properly built with asarUnpack configured.`);
-          }
-          
-          // Extract using 7zip-bin
-          // Sanitize paths to prevent command injection
-          const sanitizedSevenZipPath = sevenZipPath.replace(/"/g, '');
-          const sanitizedArchivePath = archivePath.replace(/"/g, '');
-          const sanitizedModFolder = modFolder.replace(/"/g, '');
-          
-          const cmd = `"${sanitizedSevenZipPath}" x "${sanitizedArchivePath}" -o"${sanitizedModFolder}" -y`;
-          logger.log(`Executing 7z command: ${cmd}`);
-          
-          const { stdout, stderr } = await execAsync(cmd);
-          
-          if (stderr && !stderr.includes('Everything is Ok')) {
-            console.error('7z stderr:', stderr);
-          }
-          
-          console.log('7z stdout:', stdout);
-          
-          // Clean up 7z file
-          await fs.unlink(archivePath);
-          
-        } catch (sevenZError) {
-          console.error('7z extraction failed:', sevenZError);
-          // Clean up archive file
-          try {
-            await fs.unlink(archivePath);
-          } catch {}
-          throw new Error(`Failed to extract 7z archive: ${sevenZError.message}`);
-        }
-      }
-      
-      console.log(`Successfully installed ${mod.name}`);
-    } else {
-      console.warn(`No download files found for ${mod.name}`);
-      throw new Error(`No download files available for ${mod.name}`);
-    }
-  } catch (error) {
-    console.error(`Error downloading ${mod.name}:`, error.message);
-    
-    // More specific error handling
-    if (error.response) {
-      console.error(`HTTP Status: ${error.response.status}`);
-      console.error(`Response data:`, error.response.data);
-      
-      if (error.response.status === 400) {
-        throw new Error(`Invalid mod ID ${mod.gameBananaId} for ${mod.name}. Please check the GameBanana mod ID.`);
-      } else if (error.response.status === 404) {
-        throw new Error(`Mod ${mod.name} (ID: ${mod.gameBananaId}) not found on GameBanana.`);
-      } else if (error.response.status === 429) {
-        throw new Error(`Rate limited by GameBanana. Please try again later.`);
-      }
-    }
-    
-    throw new Error(`Failed to download ${mod.name}: ${error.message}`);
-  }
-}
-
-async function configureModsIni(gamePath, selectedMods) {
-  // Create or update the mods configuration file
-  const configPath = path.join(gamePath, 'mods.ini');
-  
-  let existingConfig = '';
-  let existingMods = new Map();
-  
-  // Try to read existing config to preserve it
-  try {
-    existingConfig = await fs.readFile(configPath, 'utf8');
-    
-    // Parse existing mod entries (simple INI parser)
-    const lines = existingConfig.split('\n');
-    let currentSection = '';
-    let currentMod = {};
-    
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
-        // Save previous mod if exists
-        if (currentSection && currentSection !== 'ModManager' && currentSection !== 'Main') {
-          existingMods.set(currentSection, currentMod);
-        }
-        currentSection = trimmed.slice(1, -1);
-        currentMod = {};
-      } else if (trimmed && !trimmed.startsWith(';') && trimmed.includes('=')) {
-        const [key, ...valueParts] = trimmed.split('=');
-        const value = valueParts.join('=').trim();
-        currentMod[key.trim()] = value;
-      }
-    }
-    
-    // Save last mod
-    if (currentSection && currentSection !== 'ModManager' && currentSection !== 'Main') {
-      existingMods.set(currentSection, currentMod);
-    }
-  } catch (error) {
-    // File doesn't exist or can't be read, start fresh
-    existingConfig = '';
-  }
-  
-  // Build new config
-  let config = '[ModManager]\n';
-  config += 'EnabledMods=';
-  
-  // Add enabled mods
-  const enabledMods = selectedMods.map(modId => {
-    const mod = MODS_LIST.find(m => m.id === modId);
-    return mod ? mod.id : null;
-  }).filter(Boolean);
-  
-  config += enabledMods.join(',') + '\n\n';
-  
-  // Add mod entries (update existing or add new)
-  for (const modId of selectedMods) {
-    const mod = MODS_LIST.find(m => m.id === modId);
-    if (mod) {
-      config += `[${mod.id}]\n`;
-      config += `Name=${mod.name}\n`;
-      config += `Enabled=1\n`;
-      
-      // Preserve other settings from existing config if present
-      if (existingMods.has(mod.id)) {
-        const existingMod = existingMods.get(mod.id);
-        for (const [key, value] of Object.entries(existingMod)) {
-          if (key !== 'Name' && key !== 'Enabled') {
-            config += `${key}=${value}\n`;
-          }
-        }
-      }
-      
-      config += '\n';
-    }
-  }
-  
-  // Preserve other mods that weren't selected but exist in config
-  for (const [modId, modData] of existingMods.entries()) {
-    if (!selectedMods.includes(modId)) {
-      config += `[${modId}]\n`;
-      for (const [key, value] of Object.entries(modData)) {
-        config += `${key}=${value}\n`;
-      }
-      config += '\n';
-    }
-  }
-  
-  await fs.writeFile(configPath, config);
-}
-
 // Test GameBanana API connection (for debugging)
 ipcMain.handle('test-api', async (event, modId) => {
   try {
     if (!modId || (typeof modId !== 'number' && typeof modId !== 'string')) {
       throw new Error('Invalid mod ID provided');
     }
-    const apiUrl = `https://gamebanana.com/apiv8/Mod/${modId}?_csvProperties=_aFiles,_sName,_idRow`;
-    const response = await axios.get(apiUrl, {
-      headers: {
-        'User-Agent': 'SA2ModInstaller/1.0',
-        'Accept': 'application/json',
-      },
-      timeout: 10000
+    const apiUrl = `https://gamebanana.com/apiv8/Mod/${encodeURIComponent(String(modId))}?_csvProperties=_aFiles,_sName,_idRow`;
+    const response = await fetchJson(apiUrl, {
+      connectTimeoutMs: 10000,
+      stallTimeoutMs: 10000,
+      maxRetries: 1
     });
-    
-    console.log(`API test successful for mod ${modId}`);
-    console.log('Response keys:', Object.keys(response.data));
-    
-    if (response.data._aFiles) {
-      console.log(`Found ${response.data._aFiles.length} file(s)`);
-      console.log('First file:', response.data._aFiles[0]);
+
+    logger.log(`API test successful for mod ${modId}`);
+    logger.log('Response keys:', Object.keys(response.data || {}));
+
+    if (response.data && response.data._aFiles) {
+      logger.log(`Found ${response.data._aFiles.length} file(s)`);
+      logger.log('First file:', response.data._aFiles[0]);
     }
-    
+
     return { success: true, data: response.data };
   } catch (error) {
     console.error(`API test failed for mod ${modId}:`, error.message);
-    if (error.response) {
-      console.error('Response status:', error.response.status);
-      console.error('Response data:', error.response.data);
+    if (error.statusCode) {
+      console.error('Response status:', error.statusCode);
     }
-    return { success: false, error: error.message, response: error.response?.data };
+    return { success: false, error: error.message, response: error.responseSnippet || null };
   }
 });
 
@@ -864,11 +520,9 @@ ipcMain.handle('open-external', async (event, url) => {
   if (!url || typeof url !== 'string') {
     throw new Error('Invalid URL provided');
   }
-  // Basic URL validation
-  try {
-    new URL(url);
-  } catch {
-    throw new Error('Invalid URL format');
+  const target = new URL(url);
+  if (target.protocol !== 'https:' || target.hostname !== 'gamebanana.com') {
+    throw new Error('Only GameBanana links can be opened here.');
   }
   await shell.openExternal(url);
 });
@@ -876,4 +530,85 @@ ipcMain.handle('open-external', async (event, url) => {
 // Get app version
 ipcMain.handle('get-version', async () => {
   return packageJson.version;
+});
+
+// ---------------------------------------------------------------------------
+// Platform-specific mod manager launch and Linux / Steam Deck setup
+// ---------------------------------------------------------------------------
+
+// Open SA Mod Manager. On Windows it is opened directly; on Linux it is run
+// inside Sonic Adventure 2's own Proton prefix (Steam app 213610) through
+// protontricks-launch. Resolves to { ok, message?, ... } and never throws.
+async function launchModManager(gamePath, options = {}) {
+  if (isLinux) {
+    return linuxSupport.launchModManager(gamePath, {
+      gameExecutables: CONFIG.gameExecutables,
+      logDir: app.getPath('logs'),
+      force: Boolean(options.force)
+    });
+  }
+
+  const modManagerPath = path.join(gamePath, 'SA2ModManager.exe');
+  try {
+    await fs.access(modManagerPath);
+  } catch {
+    return { ok: false, code: 'manager-missing', message: `SA2 Mod Manager not found at ${modManagerPath}` };
+  }
+  const openError = await shell.openPath(modManagerPath);
+  return openError ? { ok: false, code: 'open-failed', message: openError } : { ok: true };
+}
+
+function requireGamePathArg(gamePath) {
+  if (!gamePath || typeof gamePath !== 'string') {
+    throw new Error('Invalid game path provided');
+  }
+}
+
+ipcMain.handle('get-platform-info', async () => ({
+  platform: process.platform,
+  arch: process.arch,
+  isLinux
+}));
+
+ipcMain.handle('launch-mod-manager', async (event, { gamePath, force } = {}) => {
+  requireGamePathArg(gamePath);
+  if (!await validateGamePath(gamePath)) {
+    return { ok: false, code: 'invalid-game-path', message: 'Invalid game installation path' };
+  }
+  return launchModManager(gamePath, { force });
+});
+
+ipcMain.handle('linux-get-status', async (event, gamePath) => {
+  if (!isLinux) return null;
+  requireGamePathArg(gamePath);
+  if (!await validateGamePath(gamePath)) {
+    return { ok: false, code: 'invalid-game-path', message: 'Invalid game installation path' };
+  }
+  return linuxSupport.getStatus(gamePath, { gameExecutables: CONFIG.gameExecutables });
+});
+
+ipcMain.handle('linux-install-prerequisites', async (event, gamePath) => {
+  if (!isLinux) return { ok: false, code: 'unsupported', message: 'Only needed on Linux' };
+  requireGamePathArg(gamePath);
+  if (!await validateGamePath(gamePath)) {
+    return { ok: false, code: 'invalid-game-path', message: 'Invalid game installation path' };
+  }
+  const sender = event.sender;
+  return linuxSupport.installPrerequisites(gamePath, {
+    gameExecutables: CONFIG.gameExecutables,
+    onLine: (line) => {
+      if (!sender.isDestroyed()) sender.send('linux-task-output', { task: 'prerequisites', line });
+    }
+  });
+});
+
+ipcMain.handle('linux-grant-flatpak-access', async (event, gamePath, approvedGrants) => {
+  if (!isLinux) return { ok: false, code: 'unsupported', message: 'Only needed on Linux' };
+  requireGamePathArg(gamePath);
+  // Only ever grant access for a real SA2 folder: the paths granted are
+  // derived from it (its Steam library, prefix and Proton).
+  if (!await validateGamePath(gamePath)) {
+    return { ok: false, code: 'invalid-game-path', message: 'Invalid game installation path' };
+  }
+  return linuxSupport.grantFlatpakAccess(gamePath, { gameExecutables: CONFIG.gameExecutables, approvedGrants });
 });

@@ -4,6 +4,11 @@ let gamePath = null;
 let modsList = [];
 let selectedMods = [];
 let currentModIndex = 0;
+// Linux: SA Mod Manager is opened from the Proton setup panel on the final
+// step (it needs .NET in SA2's prefix first), not straight after install.
+let openManagerWhenReady = false;
+let manageExisting = false;
+let installActive = false;
 
 const steps = [
     'step-welcome',
@@ -42,6 +47,14 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
     });
     
+    document.getElementById('gamebanana-btn').addEventListener('click', () =>
+        window.api.openExternal('https://gamebanana.com/mods/games/5855'));
+    document.getElementById('existing-setup-btn').addEventListener('click', () => {
+        if (!window.linuxUI || !gamePath) return;
+        manageExisting = true;
+        currentStep = steps.indexOf('step-complete');
+        showStep(currentStep);
+    });
     // Browse button listener
     const browseBtn = document.getElementById('browse-btn');
     if (browseBtn) {
@@ -59,6 +72,7 @@ function showStep(index) {
     // Show current step
     document.getElementById(steps[index]).classList.add('active');
     
+    document.querySelector('.content').scrollTop = 0;
     // Execute step-specific logic
     switch(steps[index]) {
         case 'step-detect':
@@ -73,9 +87,32 @@ function showStep(index) {
     }
     
     updateNavigation();
+
+    if (steps[index] === 'step-complete' && window.linuxUI) {
+        document.getElementById('completion-title').textContent = manageExisting ? 'Manage Sonic Adventure 2' : 'Installation Complete!';
+        document.getElementById('completion-success').classList.toggle('hidden', manageExisting);
+        window.linuxUI.onCompleteStep(gamePath, { autoLaunch: openManagerWhenReady });
+        openManagerWhenReady = false;
+    }
 }
 
-function nextStep() {
+async function nextStep() {
+    if (steps[currentStep] === 'step-install') {
+        const requested = document.getElementById('open-modloader-checkbox').checked;
+        if (window.linuxUI) {
+            openManagerWhenReady = requested;
+        } else if (requested) {
+            nextBtn.disabled = true;
+            try {
+                const result = await window.api.launchModManager({ gamePath });
+                if (!result.ok) alert(result.message);
+            } catch (error) {
+                alert(error.message);
+            } finally {
+                nextBtn.disabled = false;
+            }
+        }
+    }
     if (currentStep < steps.length - 1) {
         // Validation before moving to next step
         if (steps[currentStep] === 'step-detect' && !gamePath) {
@@ -112,7 +149,7 @@ function nextStep() {
 function previousStep() {
     if (currentStep > 0) {
         // Reset mod showcase when going back to mod selection
-        if (steps[currentStep] === 'step-mods' && currentModIndex > 0) {
+        if (steps[currentStep] === 'step-mods' && currentModIndex > 1) {
             // Go to previous mod
             currentModIndex = Math.max(0, currentModIndex - 2);
             showNextMod();
@@ -125,31 +162,25 @@ function previousStep() {
 }
 
 function updateNavigation() {
-    // Update back button
-    backBtn.disabled = currentStep === 0;
-    
-    // Update next button text and state
-    if (currentStep === steps.length - 1) {
-        nextBtn.textContent = 'Finish';
-    } else if (steps[currentStep] === 'step-install') {
-        nextBtn.textContent = 'Next →';
-        nextBtn.disabled = true; // Will be enabled when installation completes
-    } else if (steps[currentStep] === 'step-mods' && currentModIndex < modsList.length - 1) {
-        nextBtn.textContent = 'Next →';
-    } else {
-        nextBtn.textContent = 'Next →';
-    }
-    
-    // Special handling for mod selection step
-    if (steps[currentStep] === 'step-mods') {
-        if (currentModIndex >= modsList.length - 1) {
-            nextBtn.textContent = 'Install';
-        }
-    }
+    const step = steps[currentStep];
+    backBtn.disabled = installActive || step === 'step-welcome' || step === 'step-complete';
+    nextBtn.disabled = step === 'step-install' || (step === 'step-detect' && !gamePath) ||
+        (step === 'step-mods' && !currentModIndex);
+    nextBtn.textContent = step === 'step-complete' ? 'Finish'
+        : step === 'step-mods' && currentModIndex > 0 && currentModIndex === modsList.length ? 'Install'
+        : 'Next →';
+}
+
+function showFolderActions(result) {
+    document.getElementById('browse-btn').classList.toggle('hidden', Boolean(result.found && !window.linuxUI));
+    document.getElementById('existing-setup-btn').classList.toggle('hidden', !result.hasManager);
 }
 
 // Game detection
 async function detectGame() {
+    gamePath = null;
+    document.getElementById('browse-btn').classList.add('hidden');
+    document.getElementById('existing-setup-btn').classList.add('hidden');
     const spinner = document.getElementById('detection-spinner');
     const message = document.getElementById('detection-message');
     const foundDiv = document.getElementById('game-found');
@@ -166,6 +197,9 @@ async function detectGame() {
         const result = await window.api.detectGame();
         
         spinner.style.display = 'none';
+        if (steps[currentStep] !== 'step-detect') return;
+        showFolderActions(result);
+        if (window.linuxUI) window.linuxUI.onDetectResult(result);
         
         if (result.found) {
             gamePath = result.path;
@@ -179,6 +213,8 @@ async function detectGame() {
             nextBtn.disabled = true;
         }
     } catch (error) {
+        if (steps[currentStep] !== 'step-detect') return;
+        showFolderActions({ found: false });
         console.error('Detection error:', error);
         spinner.style.display = 'none';
         message.textContent = 'Error during detection.';
@@ -192,6 +228,8 @@ async function browseForGame() {
     
     if (result.found) {
         gamePath = result.path;
+        showFolderActions(result);
+        if (window.linuxUI) window.linuxUI.onGamePathSelected(gamePath);
         document.getElementById('game-not-found').classList.add('hidden');
         document.getElementById('game-found').classList.remove('hidden');
         document.getElementById('game-path').textContent = gamePath;
@@ -204,8 +242,8 @@ async function browseForGame() {
 
 // Mod selection
 async function loadModsList() {
-    modsList = await window.api.getModsList();
     currentModIndex = 0;
+    modsList = await window.api.getModsList();
     selectedMods = [];
     
     // Add required mods to selected list
@@ -339,12 +377,14 @@ async function startInstallation() {
     const errorDiv = document.getElementById('install-error');
     const openModloaderCheckbox = document.getElementById('open-modloader-checkbox');
     
+    installActive = true;
+    progressFill.style.width = '0%';
     // Reset UI
     completeDiv.classList.add('hidden');
     errorDiv.classList.add('hidden');
     nextBtn.disabled = true;
     backBtn.disabled = true;
-    cancelBtn.disabled = true;
+    cancelBtn.disabled = false;
     
     // Disable checkbox during installation
     openModloaderCheckbox.disabled = true;
@@ -358,7 +398,7 @@ async function startInstallation() {
         }
         
         if (data.status === 'downloading') {
-            detailsElement.textContent = 'Downloading files from GameBanana...';
+            detailsElement.textContent = 'Downloading and checking files…';
         } else if (data.status === 'installing') {
             detailsElement.textContent = 'Extracting and configuring mods...';
         } else if (data.status === 'configuring') {
@@ -367,13 +407,7 @@ async function startInstallation() {
     });
     
     try {
-        const openModloader = openModloaderCheckbox.checked;
-        const result = await window.api.installMods({
-            gamePath: gamePath,
-            selectedMods: selectedMods,
-            openModloader: openModloader
-        });
-        
+        const result = await window.api.installMods({ gamePath, selectedMods });
         if (result.success) {
             progressFill.style.width = '100%';
             statusElement.textContent = 'Installation completed!';
@@ -391,6 +425,7 @@ async function startInstallation() {
         backBtn.disabled = false;
         cancelBtn.disabled = false;
     } finally {
+        installActive = false;
         // Re-enable checkbox after installation
         openModloaderCheckbox.disabled = false;
     }

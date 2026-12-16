@@ -436,3 +436,181 @@ body {
 ::-webkit-scrollbar-thumb:hover {
     background: #555;
 }
+
+/* Platform-specific content (linux-ui.js adds body.platform-linux on Linux) */
+.linux-only {
+    display: none !important;
+}
+
+body.platform-linux .linux-only {
+    display: revert !important;
+}
+
+body.platform-linux .linux-only.hidden,
+body.platform-linux .windows-only {
+    display: none !important;
+}
+
+body.platform-linux {
+    font-family: 'Segoe UI', 'Noto Sans', Cantarell, Ubuntu, 'DejaVu Sans', sans-serif;
+}
+
+/* Linux / Steam Deck setup panel */
+.linux-detect-info p {
+    margin-bottom: 4px;
+    font-size: 13px;
+    word-break: break-all;
+}
+
+.linux-setup {
+    background: #f7fafc;
+    border: 1px solid #cbd5e0;
+    border-radius: 5px;
+    padding: 8px;
+    margin: 12px 0;
+}
+
+.linux-setup h3 {
+    color: #2c5282;
+    margin-bottom: 6px;
+}
+
+.linux-hint {
+    font-size: 13px;
+}
+
+.linux-checklist {
+    list-style: none;
+    margin: 6px 0 !important;
+    padding: 0;
+}
+
+.linux-check {
+    display: flex;
+    gap: 6px;
+    font-size: 13px;
+    margin-bottom: 4px;
+}
+
+.linux-check-text {
+    word-break: break-all;
+}
+
+.linux-check-detail {
+    color: #718096;
+}
+
+.linux-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.linux-actions .link-btn {
+    margin-top: 6px;
+    padding: 8px 14px;
+}
+
+.link-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+.link-btn-secondary {
+    background: #718096;
+}
+
+.link-btn-secondary:hover {
+    background: #4a5568;
+}
+
+.linux-busy {
+    font-size: 13px;
+    color: #2c5282;
+    margin-top: 8px;
+}
+
+.linux-log,
+.linux-commands {
+    background: #1a202c;
+    color: #e2e8f0;
+    font-family: 'DejaVu Sans Mono', 'Noto Sans Mono', 'Courier New', monospace;
+    font-size: 11px;
+    padding: 6px;
+    border-radius: 4px;
+    max-height: 160px;
+    overflow: auto;
+    white-space: pre-wrap;
+    word-break: break-all;
+    user-select: text;
+    margin-top: 8px;
+}
+
+.linux-next {
+    margin: 10px 0 6px 25px;
+    font-size: 13px;
+}
+
+.linux-commands-box summary {
+    cursor: pointer;
+    font-size: 13px;
+    color: #2c5282;
+}
+
+.linux-inline-hint {
+    display: block;
+    font-size: 12px;
+    color: #718096;
+    margin-left: 26px;
+}
+
+.linux-check-warn .linux-check-detail {
+    color: #975a16;
+}
+
+.linux-check-bad .linux-check-detail {
+    color: #c53030;
+}
+
+/* Steam Deck / touch screens: comfortable touch targets (about 40px) */
+body.platform-linux .nav-btn,
+body.platform-linux .browse-btn,
+body.platform-linux .link-btn {
+    min-height: 40px;
+    touch-action: manipulation;
+}
+
+body.platform-linux input[type="checkbox"] {
+    width: 22px;
+    height: 22px;
+}
+
+body.platform-linux .linux-log,
+body.platform-linux .linux-commands,
+body.platform-linux .linux-issues-text,
+body.platform-linux #linux-issues p {
+    user-select: text;
+}
+
+/* Short windows (scaled Deck desktop, small laptops): tighten spacing so the
+   navigation buttons stay visible; the content area scrolls. */
+@media (max-height: 600px) {
+    body.platform-linux .header {
+        padding: 4px 10px;
+    }
+
+    body.platform-linux .sonic-icon {
+        width: 28px;
+        height: 28px;
+    }
+
+    body.platform-linux .step h2 {
+        font-size: 17px;
+        margin-bottom: 6px;
+    }
+
+    body.platform-linux .linux-log,
+    body.platform-linux .linux-commands {
+        max-height: 110px;
+    }
+}
